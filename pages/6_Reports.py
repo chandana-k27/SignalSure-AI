@@ -1195,7 +1195,7 @@ if not prediction_scores.empty:
 
     download_csv(
         "Download Forecast Metrics CSV",
-        prediction_scores.reset_index(names="Model"),
+        prediction_scores.reset_index(drop=True),
         "SignalSure_Forecast_Metrics.csv"
     )
 
