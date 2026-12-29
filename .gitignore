@@ -9,8 +9,6 @@ env/
 __pycache__/
 *.py[cod]
 *.log
-
-
 .env
 .env.*
 !.env.example
@@ -20,7 +18,7 @@ __pycache__/
 .vscode/
 .ipynb_checkpoints/
 .pytest_cache/
-
+*.pytest_cache
 /streamlit/
 .DS_Store
 Thumbs.db

@@ -12,32 +12,23 @@ from sklearn.preprocessing import StandardScaler
 
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER
-from reportlab.graphics.shapes import Drawing, Line, String
-from reportlab.graphics.charts.linecharts import HorizontalLineChart
-from reportlab.platypus import KeepTogether
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.units import mm
 from reportlab.platypus import (
-    SimpleDocTemplate,
-    Paragraph,
-    Spacer,
-    Table,
-    TableStyle,
-    PageBreak
+    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak
 )
 
 from utils.data_loader import (
     load_dataset,
     get_available_datasets,
     get_dataset_summary,
-    load_gold_table,
-    get_available_gold_tables
+    load_gold_table
 )
 
 
 # =====================================================
-# PAGE CONFIGURATION
+# 1. PAGE CONFIGURATION AND SOURCE
 # =====================================================
 
 st.set_page_config(
@@ -47,132 +38,216 @@ st.set_page_config(
 )
 
 st.title("📑 SignalSure AI – Reports & Insights")
-st.divider()
-st.subheader("Databricks Consolidated Report")
-
-if st.button("Load Consolidated Report from Databricks"):
-    try:
-        report_tables = {
-            "Order Summary": "gold_order_summary",
-            "Monthly Sales": "gold_monthly_sales",
-            "Category Performance": "gold_category_performance",
-            "State Performance": "gold_state_performance",
-            "Payment Analysis": "gold_payment_analysis",
-            "Data Quality": "gold_data_quality",
-            "Payment Anomalies": "gold_payment_anomalies",
-            "Forecast Metrics": "gold_forecast_metrics",
-            "Weekly Predictions": "gold_weekly_predictions"
-        }
-
-        for report_name, table_name in report_tables.items():
-            st.write(f"**{report_name}**")
-            report_df = load_gold_table(table_name)
-            st.dataframe(report_df, width="stretch")
-
-        st.success("Consolidated report data loaded from Databricks.")
-
-    except Exception as e:
-        st.error(f"Databricks report loading failed: {e}")
-st.caption(
-    "Professional business intelligence, data quality "
-    "and anomaly reporting."
-)
+st.caption("Professional business intelligence, data quality and anomaly reporting.")
 
 st.info(
-    "Reports are generated from the available Olist datasets. "
-    "Original raw datasets are not modified."
+    "Reports use the selected source. Original raw CSV datasets "
+    "are not modified."
 )
 
+previous_source = st.session_state.get(
+    "signalsure_active_source", "Local CSV"
+)
 
-# =====================================================
-# DATA LOADING
-# =====================================================
+source = st.radio(
+    "Select report data source",
+    ["Local CSV", "Databricks"],
+    index=1 if str(previous_source).lower() == "databricks" else 0,
+    horizontal=True
+)
 
-@st.cache_data(show_spinner=False)
-def load_report_dataset(file_name):
-    return load_dataset(file_name)
+st.session_state["signalsure_active_source"] = source
 
-
-available_files = get_available_datasets()
-
-if not available_files:
-    st.error(
-        "No CSV datasets found in data/raw. "
-        "Please upload your Olist datasets through Data Management."
-    )
-    st.stop()
-
-
-def get_data(file_name):
-    """Load a dataset safely and return None if unavailable."""
-    if file_name not in available_files:
-        return None
-
-    try:
-        return load_report_dataset(file_name)
-    except Exception as error:
-        st.warning(f"Could not load {file_name}: {error}")
-        return None
-
-
-orders = get_data("olist_orders_dataset.csv")
-items = get_data("olist_order_items_dataset.csv")
-customers = get_data("olist_customers_dataset.csv")
-payments = get_data("olist_order_payments_dataset.csv")
+generated_at = datetime.now()
 
 
 # =====================================================
-# HELPER FUNCTIONS
+# 2. COMMON HELPERS
 # =====================================================
 
 def money(value):
-    if pd.isna(value):
+    try:
+        value = float(value)
+        if not np.isfinite(value):
+            return "Not available"
+        return f"R$ {value:,.2f}"
+    except (TypeError, ValueError):
         return "Not available"
-    return f"R$ {value:,.2f}"
+
+
+def number(value):
+    try:
+        return float(pd.to_numeric(value, errors="coerce"))
+    except (TypeError, ValueError):
+        return 0.0
 
 
 def safe_percentage(numerator, denominator):
-    if denominator == 0:
+    if not denominator:
         return 0.0
-    return round((numerator / denominator) * 100, 2)
+    return round(float(numerator) / float(denominator) * 100, 2)
 
 
 def dataframe_csv(df):
     return df.to_csv(index=False).encode("utf-8-sig")
 
 
-def add_pdf_table(elements, data, widths=None):
-    table = Table(
-        data,
-        colWidths=widths,
-        repeatRows=1,
-        hAlign="LEFT"
-    )
+def first_existing(df, candidates):
+    for column in candidates:
+        if column in df.columns:
+            return column
+    return None
 
-    table.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D9E2F3")),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [
-            colors.white,
-            colors.HexColor("#F2F6FA")
-        ]),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-        ("TOPPADDING", (0, 0), (-1, -1), 6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
-    ]))
 
-    elements.append(table)
-    elements.append(Spacer(1, 10))
+def download_csv(label, df, filename):
+    if df is not None and not df.empty:
+        st.download_button(
+            label,
+            dataframe_csv(df),
+            file_name=filename,
+            mime="text/csv"
+        )
+
+
+def load_gold_safely(table_name):
+    try:
+        result = load_gold_table(table_name)
+        if result is None:
+            return pd.DataFrame()
+        return result
+    except Exception as error:
+        st.warning(f"Could not load {table_name}: {error}")
+        return pd.DataFrame()
 
 
 # =====================================================
-# BUSINESS ANALYTICS
+# 3. LOAD DATA BASED ON SELECTED SOURCE
+# =====================================================
+
+orders = pd.DataFrame()
+items = pd.DataFrame()
+customers = pd.DataFrame()
+payments = pd.DataFrame()
+
+monthly_gold = pd.DataFrame()
+state_gold = pd.DataFrame()
+quality_gold = pd.DataFrame()
+anomalies_gold = pd.DataFrame()
+forecast_gold = pd.DataFrame()
+predictions_gold = pd.DataFrame()
+order_gold = pd.DataFrame()
+
+available_files = []
+dataset_frames = {}
+load_notes = []
+
+if source == "Local CSV":
+
+    available_files = [
+        f for f in get_available_datasets()
+        if str(f).lower().endswith(".csv")
+    ]
+
+    if not available_files:
+        st.error(
+            "No local CSV datasets were found in data/raw. "
+            "Upload the Olist CSV files through Data Management."
+        )
+        st.stop()
+
+    def get_csv(file_name):
+        if file_name not in available_files:
+            return pd.DataFrame()
+
+        try:
+            return load_dataset(file_name)
+        except Exception as error:
+            load_notes.append(f"{file_name}: {error}")
+            return pd.DataFrame()
+
+    for file_name in available_files:
+        dataset_frames[file_name] = get_csv(file_name)
+
+    orders = dataset_frames.get(
+        "olist_orders_dataset.csv", pd.DataFrame()
+    )
+
+    items = dataset_frames.get(
+        "olist_order_items_dataset.csv", pd.DataFrame()
+    )
+
+    customers = dataset_frames.get(
+        "olist_customers_dataset.csv", pd.DataFrame()
+    )
+
+    payments = dataset_frames.get(
+        "olist_order_payments_dataset.csv", pd.DataFrame()
+    )
+
+else:
+
+    st.subheader("Databricks Gold Data")
+
+    gold_tables = {
+        "Order Summary": "gold_order_summary",
+        "Monthly Sales": "gold_monthly_sales",
+        "State Performance": "gold_state_performance",
+        "Payment Analysis": "gold_payment_analysis",
+        "Data Quality": "gold_data_quality",
+        "Payment Anomalies": "gold_payment_anomalies",
+        "Forecast Metrics": "gold_forecast_metrics",
+        "Weekly Predictions": "gold_weekly_predictions"
+    }
+
+    with st.spinner("Loading Databricks Gold tables..."):
+
+        order_gold = load_gold_safely("gold_order_summary")
+        monthly_gold = load_gold_safely("gold_monthly_sales")
+        state_gold = load_gold_safely("gold_state_performance")
+        payments = load_gold_safely("gold_payment_analysis")
+        quality_gold = load_gold_safely("gold_data_quality")
+        anomalies_gold = load_gold_safely("gold_payment_anomalies")
+        forecast_gold = load_gold_safely("gold_forecast_metrics")
+        predictions_gold = load_gold_safely("gold_weekly_predictions")
+
+    table_status = pd.DataFrame([
+        {
+            "Gold Table": name,
+            "Records": len(df),
+            "Status": "Loaded" if not df.empty else "Empty / unavailable"
+        }
+        for name, df in [
+            ("gold_order_summary", order_gold),
+            ("gold_monthly_sales", monthly_gold),
+            ("gold_state_performance", state_gold),
+            ("gold_payment_analysis", payments),
+            ("gold_data_quality", quality_gold),
+            ("gold_payment_anomalies", anomalies_gold),
+            ("gold_forecast_metrics", forecast_gold),
+            ("gold_weekly_predictions", predictions_gold)
+        ]
+    ])
+
+    st.dataframe(table_status, width="stretch", hide_index=True)
+
+    if all(
+        df.empty for df in [
+            order_gold, monthly_gold, state_gold, payments,
+            quality_gold, anomalies_gold, forecast_gold,
+            predictions_gold
+        ]
+    ):
+        st.error(
+            "No Gold tables could be loaded. Check the Databricks "
+            "connection and catalog/schema configuration."
+        )
+        st.stop()
+
+    orders = order_gold
+
+
+# =====================================================
+# 4. BUSINESS ANALYTICS
 # =====================================================
 
 business_metrics = []
@@ -185,78 +260,64 @@ delivered_orders = None
 total_revenue = None
 average_order_value = None
 
-if orders is not None and items is not None:
+if source == "Local CSV":
 
-    required_order_columns = {
-        "order_id",
-        "order_status",
-        "order_purchase_timestamp"
+    required_orders = {
+        "order_id", "order_status", "order_purchase_timestamp"
     }
 
-    required_item_columns = {"order_id", "price"}
-
     if (
-        required_order_columns.issubset(orders.columns)
-        and required_item_columns.issubset(items.columns)
+        not orders.empty
+        and not items.empty
+        and required_orders.issubset(orders.columns)
+        and {"order_id", "price"}.issubset(items.columns)
     ):
 
-        orders_work = orders.copy()
-        items_work = items.copy()
+        order_work = orders.copy()
+        item_work = items.copy()
 
-        orders_work["order_purchase_timestamp"] = pd.to_datetime(
-            orders_work["order_purchase_timestamp"],
+        order_work["order_status"] = (
+            order_work["order_status"].astype(str).str.lower()
+        )
+
+        order_work["order_purchase_timestamp"] = pd.to_datetime(
+            order_work["order_purchase_timestamp"],
             errors="coerce"
         )
 
-        items_work["price"] = pd.to_numeric(
-            items_work["price"],
-            errors="coerce"
+        item_work["price"] = pd.to_numeric(
+            item_work["price"], errors="coerce"
         )
 
-        total_orders = int(orders_work["order_id"].nunique())
+        total_orders = int(order_work["order_id"].nunique())
 
-        delivered = orders_work[
-            orders_work["order_status"].astype(str).str.lower()
-            == "delivered"
+        delivered = order_work[
+            order_work["order_status"] == "delivered"
         ].copy()
 
         delivered_orders = int(delivered["order_id"].nunique())
 
-        delivered_items = items_work[
-            items_work["order_id"].isin(delivered["order_id"])
-        ].copy()
+        delivered_items = item_work[
+            item_work["order_id"].isin(delivered["order_id"])
+        ]
 
         total_revenue = float(
-            delivered_items["price"].sum(min_count=1)
-        ) if delivered_items["price"].notna().any() else 0.0
+            delivered_items["price"].sum()
+        )
 
         average_order_value = (
             total_revenue / delivered_orders
-            if delivered_orders > 0 else 0.0
+            if delivered_orders else 0
         )
-
-        business_metrics = [
-            ["Metric", "Value"],
-            ["Total unique orders", f"{total_orders:,}"],
-            ["Delivered unique orders", f"{delivered_orders:,}"],
-            ["Delivered item-price revenue", money(total_revenue)],
-            ["Average revenue per delivered order", money(average_order_value)],
-            [
-                "Delivery rate",
-                f"{safe_percentage(delivered_orders, total_orders)}%"
-            ]
-        ]
 
         revenue_by_order = (
             delivered_items.groupby("order_id", as_index=False)["price"]
             .sum()
         )
 
-        delivered_dates = delivered[
+        revenue_by_date = delivered[
             ["order_id", "order_purchase_timestamp"]
-        ].dropna()
-
-        revenue_by_date = delivered_dates.merge(
+        ].dropna().merge(
             revenue_by_order,
             on="order_id",
             how="inner"
@@ -265,20 +326,20 @@ if orders is not None and items is not None:
         if not revenue_by_date.empty:
             revenue_by_date["month"] = (
                 revenue_by_date["order_purchase_timestamp"]
-                .dt.to_period("M")
-                .astype(str)
+                .dt.to_period("M").astype(str)
             )
 
             monthly_revenue = (
                 revenue_by_date.groupby("month", as_index=False)["price"]
                 .sum()
                 .rename(columns={"price": "revenue"})
+                .sort_values("month")
             )
 
-        if customers is not None and {
-            "customer_id",
-            "customer_state"
-        }.issubset(customers.columns):
+        if (
+            not customers.empty
+            and {"customer_id", "customer_state"}.issubset(customers.columns)
+        ):
 
             state_orders = delivered.merge(
                 customers[["customer_id", "customer_state"]].drop_duplicates(
@@ -305,265 +366,643 @@ if orders is not None and items is not None:
 
     else:
         business_notes.append(
-            "Business analysis skipped: required columns were missing."
+            "Business analysis requires orders and order-items CSV files "
+            "with their expected columns."
         )
 
 else:
-    business_notes.append(
-        "Business analysis unavailable: orders or order-items dataset missing."
-    )
+
+    if not order_gold.empty:
+
+        order_id_col = first_existing(
+            order_gold, ["order_id", "Order_ID"]
+        )
+
+        status_col = first_existing(
+            order_gold, ["order_status", "Order_Status"]
+        )
+
+        revenue_col = first_existing(
+            order_gold, ["item_revenue", "total_revenue", "revenue"]
+        )
+
+        total_orders = (
+            int(order_gold[order_id_col].nunique())
+            if order_id_col else len(order_gold)
+        )
+
+        if status_col:
+            delivered_mask = (
+                order_gold[status_col].astype(str).str.lower() == "delivered"
+            )
+            delivered_orders = (
+                int(order_gold.loc[delivered_mask, order_id_col].nunique())
+                if order_id_col else int(delivered_mask.sum())
+            )
+
+            if revenue_col:
+                total_revenue = number(
+                    pd.to_numeric(
+                        order_gold.loc[delivered_mask, revenue_col],
+                        errors="coerce"
+                    ).sum()
+                )
+
+        elif revenue_col:
+            total_revenue = number(
+                pd.to_numeric(order_gold[revenue_col], errors="coerce").sum()
+            )
+
+        if delivered_orders is None:
+            delivered_orders = (
+                int(order_gold[order_id_col].nunique())
+                if order_id_col else len(order_gold)
+            )
+
+        if total_revenue is not None:
+            average_order_value = (
+                total_revenue / delivered_orders
+                if delivered_orders else 0
+            )
+
+    if not monthly_gold.empty:
+
+        month_col = first_existing(
+            monthly_gold, ["purchase_month", "month", "Month"]
+        )
+
+        revenue_col = first_existing(
+            monthly_gold, ["total_revenue", "revenue", "Revenue"]
+        )
+
+        if month_col and revenue_col:
+            monthly_revenue = monthly_gold[
+                [month_col, revenue_col]
+            ].copy()
+
+            monthly_revenue.columns = ["month", "revenue"]
+
+            monthly_revenue["revenue"] = pd.to_numeric(
+                monthly_revenue["revenue"], errors="coerce"
+            ).fillna(0)
+
+            monthly_revenue = monthly_revenue.sort_values("month")
+
+    if not state_gold.empty:
+
+        state_col = first_existing(
+            state_gold, ["customer_state", "state", "State"]
+        )
+
+        revenue_col = first_existing(
+            state_gold, ["total_revenue", "revenue", "Revenue"]
+        )
+
+        delivered_col = first_existing(
+            state_gold, ["delivered_orders", "total_orders"]
+        )
+
+        if state_col and revenue_col:
+            state_performance = state_gold.copy()
+
+            rename = {
+                state_col: "customer_state",
+                revenue_col: "revenue"
+            }
+
+            if delivered_col:
+                rename[delivered_col] = "delivered_orders"
+
+            state_performance = state_performance.rename(columns=rename)
+
+            if "delivered_orders" not in state_performance:
+                state_performance["delivered_orders"] = np.nan
+
+            state_performance["revenue"] = pd.to_numeric(
+                state_performance["revenue"], errors="coerce"
+            ).fillna(0)
+
+            state_performance = state_performance.sort_values(
+                "revenue", ascending=False
+            )
+
+    if monthly_revenue.empty:
+        business_notes.append(
+            "Monthly revenue chart unavailable: expected month and revenue "
+            "columns were not found in gold_monthly_sales."
+        )
+
+    if state_performance.empty:
+        business_notes.append(
+            "State performance unavailable: expected state and revenue "
+            "columns were not found in gold_state_performance."
+        )
+
+if total_orders is not None:
+    business_metrics = [
+        ["Metric", "Value"],
+        ["Total unique orders", f"{total_orders:,}"],
+        [
+            "Delivered orders",
+            f"{delivered_orders:,}" if delivered_orders is not None else "N/A"
+        ],
+        [
+            "Delivered item-price revenue",
+            money(total_revenue)
+        ],
+        [
+            "Average order value",
+            money(average_order_value)
+        ],
+        [
+            "Delivery rate",
+            (
+                f"{safe_percentage(delivered_orders, total_orders)}%"
+                if delivered_orders is not None else "N/A"
+            )
+        ]
+    ]
 
 
 # =====================================================
-# DATA QUALITY ANALYSIS
+# 5. DATA QUALITY REPORT
 # =====================================================
 
 quality_rows = []
 total_missing = 0
-total_duplicates_all = 0
 total_duplicates_business = 0
 geolocation_duplicates = 0
 dataset_count = 0
 
-for file_name in available_files:
-    df = get_data(file_name)
-    if df is None:
-        continue
+if source == "Local CSV":
 
-    summary = get_dataset_summary(df)
-    rows = int(summary["rows"])
-    missing = int(summary["missing_values"])
-    duplicates = int(summary["duplicate_rows"])
-    missing_pct = safe_percentage(missing, rows * int(summary["columns"])) if rows else 0.0
-    duplicate_pct = safe_percentage(duplicates, rows) if rows else 0.0
+    for file_name, df in dataset_frames.items():
 
-    quality_rows.append({
-        "Dataset": file_name,
-        "Rows": rows,
-        "Columns": int(summary["columns"]),
-        "Missing Values": missing,
-        "Missing Cells (%)": missing_pct,
-        "Exact Duplicate Rows": duplicates,
-        "Duplicate Rows (%)": duplicate_pct,
-        "Memory (MB)": round(float(summary["memory_usage_mb"]), 2)
-    })
+        if df is None or df.empty:
+            continue
 
-    total_missing += missing
-    total_duplicates_all += duplicates
-    if file_name == "olist_geolocation_dataset.csv":
-        geolocation_duplicates += duplicates
-    else:
-        total_duplicates_business += duplicates
-    dataset_count += 1
+        summary = get_dataset_summary(df)
 
-quality_df = pd.DataFrame(quality_rows)
+        rows = int(summary["rows"])
+        columns = int(summary["columns"])
+        missing = int(summary["missing_values"])
+        duplicates = int(summary["duplicate_rows"])
+
+        missing_pct = (
+            safe_percentage(missing, rows * columns)
+            if rows and columns else 0
+        )
+
+        duplicate_pct = (
+            safe_percentage(duplicates, rows)
+            if rows else 0
+        )
+
+        quality_rows.append({
+            "Dataset": file_name,
+            "Rows": rows,
+            "Columns": columns,
+            "Missing Values": missing,
+            "Missing Cells (%)": missing_pct,
+            "Exact Duplicate Rows": duplicates,
+            "Duplicate Rows (%)": duplicate_pct,
+            "Memory (MB)": round(
+                float(summary.get("memory_usage_mb", 0)), 2
+            )
+        })
+
+        total_missing += missing
+
+        if "geolocation" in file_name.lower():
+            geolocation_duplicates += duplicates
+        else:
+            total_duplicates_business += duplicates
+
+        dataset_count += 1
+
+    quality_df = pd.DataFrame(quality_rows)
+
+else:
+
+    quality_df = pd.DataFrame()
+
+    if not quality_gold.empty:
+
+        dataset_col = first_existing(
+            quality_gold, ["Dataset", "dataset", "table_name"]
+        )
+
+        rows_col = first_existing(
+            quality_gold, ["Total_Rows", "total_rows", "Rows"]
+        )
+
+        missing_col = first_existing(
+            quality_gold, ["Total_Missing", "total_missing", "Missing Values"]
+        )
+
+        duplicates_col = first_existing(
+            quality_gold, ["Duplicate_Rows", "duplicate_rows", "Duplicates"]
+        )
+
+        trust_col = first_existing(
+            quality_gold, ["Trust_Score", "trust_score"]
+        )
+
+        quality_df = quality_gold.copy()
+
+        rename = {}
+        if dataset_col:
+            rename[dataset_col] = "Dataset"
+        if rows_col:
+            rename[rows_col] = "Rows"
+        if missing_col:
+            rename[missing_col] = "Missing Values"
+        if duplicates_col:
+            rename[duplicates_col] = "Exact Duplicate Rows"
+        if trust_col:
+            rename[trust_col] = "Trust Score"
+
+        quality_df = quality_df.rename(columns=rename)
+
+        if "Rows" in quality_df:
+            total_rows = pd.to_numeric(
+                quality_df["Rows"], errors="coerce"
+            ).fillna(0)
+            dataset_count = len(quality_df)
+
+        if "Missing Values" in quality_df:
+            total_missing = int(
+                pd.to_numeric(
+                    quality_df["Missing Values"], errors="coerce"
+                ).fillna(0).sum()
+            )
+
+        if "Exact Duplicate Rows" in quality_df:
+            total_duplicates_business = int(
+                pd.to_numeric(
+                    quality_df["Exact Duplicate Rows"], errors="coerce"
+                ).fillna(0).sum()
+            )
+
+        quality_df["Source"] = "Databricks Gold"
+
 
 # =====================================================
-# ANOMALY ANALYSIS
+# 6. ANOMALY REPORT
 # =====================================================
 
 anomaly_df = pd.DataFrame()
 anomaly_metrics = []
 anomaly_notes = []
 
-if payments is not None and "payment_value" in payments.columns:
+if source == "Local CSV":
 
-    payment_values = pd.to_numeric(
-        payments["payment_value"],
-        errors="coerce"
-    ).dropna()
+    if (
+        not payments.empty
+        and "payment_value" in payments.columns
+    ):
 
-    payment_values = payment_values[
-        payment_values >= 0
-    ]
+        payment_values = pd.to_numeric(
+            payments["payment_value"], errors="coerce"
+        ).dropna()
 
-    if not payment_values.empty:
+        payment_values = payment_values[payment_values >= 0]
 
-        q1 = payment_values.quantile(0.25)
-        q3 = payment_values.quantile(0.75)
-        iqr = q3 - q1
+        if not payment_values.empty:
 
-        lower_limit = max(0, q1 - (1.5 * iqr))
-        upper_limit = q3 + (1.5 * iqr)
+            q1 = payment_values.quantile(0.25)
+            q3 = payment_values.quantile(0.75)
+            iqr = q3 - q1
 
-        flagged = payment_values[
-            (payment_values < lower_limit)
-            | (payment_values > upper_limit)
-        ]
+            lower_limit = max(0, q1 - 1.5 * iqr)
+            upper_limit = q3 + 1.5 * iqr
 
-        anomaly_df = pd.DataFrame({
-            "Metric": [
-                "Valid non-negative payment records",
-                "Unusual payment records",
-                "Unusual record percentage",
-                "Lower IQR limit",
-                "Upper IQR limit",
-                "Total flagged payment value"
-            ],
-            "Value": [
-                len(payment_values),
-                len(flagged),
-                f"{safe_percentage(len(flagged), len(payment_values))}%",
-                money(lower_limit),
-                money(upper_limit),
-                money(flagged.sum())
+            flagged = payment_values[
+                (payment_values < lower_limit)
+                | (payment_values > upper_limit)
             ]
-        })
 
-        anomaly_metrics = [
-            ["Metric", "Value"],
-            ["Valid payment records", f"{len(payment_values):,}"],
-            ["Unusual payment records", f"{len(flagged):,}"],
-            [
-                "Unusual record percentage",
-                f"{safe_percentage(len(flagged), len(payment_values))}%"
-            ],
-            ["Lower IQR threshold", money(lower_limit)],
-            ["Upper IQR threshold", money(upper_limit)],
-            ["Total flagged payment value", money(flagged.sum())]
-        ]
+            anomaly_df = pd.DataFrame({
+                "Metric": [
+                    "Valid non-negative payment records",
+                    "Unusual payment records",
+                    "Unusual record percentage",
+                    "Lower IQR limit",
+                    "Upper IQR limit",
+                    "Total flagged payment value"
+                ],
+                "Value": [
+                    f"{len(payment_values):,}",
+                    f"{len(flagged):,}",
+                    f"{safe_percentage(len(flagged), len(payment_values))}%",
+                    money(lower_limit),
+                    money(upper_limit),
+                    money(flagged.sum())
+                ]
+            })
 
+            anomaly_metrics = [
+                ["Metric", "Value"],
+                ["Valid payment records", f"{len(payment_values):,}"],
+                ["Unusual payment records", f"{len(flagged):,}"],
+                [
+                    "Unusual record percentage",
+                    f"{safe_percentage(len(flagged), len(payment_values))}%"
+                ],
+                ["Lower IQR threshold", money(lower_limit)],
+                ["Upper IQR threshold", money(upper_limit)],
+                ["Total flagged payment value", money(flagged.sum())]
+            ]
+
+    else:
         anomaly_notes.append(
-            "Unusual payments are statistical outliers identified "
-            "using the IQR method. They are not confirmed fraud."
+            "Payment CSV or payment_value column is unavailable."
         )
 
 else:
-    anomaly_notes.append(
-        "Anomaly analysis unavailable: payment dataset or payment_value column missing."
-    )
+
+    if not anomalies_gold.empty:
+
+        anomaly_df = anomalies_gold.copy()
+
+        value_col = first_existing(
+            anomaly_df, ["payment_value", "Payment_Value"]
+        )
+
+        order_col = first_existing(
+            anomaly_df, ["order_id", "Order_ID"]
+        )
+
+        anomaly_count = len(anomaly_df)
+
+        flagged_value = (
+            pd.to_numeric(
+                anomaly_df[value_col], errors="coerce"
+            ).fillna(0).sum()
+            if value_col else 0
+        )
+
+        anomaly_metrics = [
+            ["Metric", "Value"],
+            ["Records returned by Gold anomaly table", f"{anomaly_count:,}"],
+            [
+                "Unique affected orders",
+                (
+                    f"{anomaly_df[order_col].nunique():,}"
+                    if order_col else "Not available"
+                )
+            ],
+            [
+                "Total returned payment value",
+                money(flagged_value)
+            ]
+        ]
+
+        anomaly_notes.append(
+            "Databricks anomaly results are read from gold_payment_anomalies. "
+            "The returned rows are treated as precomputed anomaly results; "
+            "the IQR thresholds are not recalculated from this table."
+        )
+
+    else:
+        anomaly_notes.append(
+            "gold_payment_anomalies is empty or unavailable."
+        )
 
 
 # =====================================================
-# PREDICTIVE ANALYTICS (REPRODUCES THE EXISTING PREDICTION PAGE)
+# 7. PREDICTIVE ANALYTICS
 # =====================================================
 
-PRED_START, PRED_END = "2017-01-01", "2018-08-31"
-PRED_LAGS = 4
-PRED_VARIANTS = {
-    "Ridge + trend": dict(use_trend=True, predict_change=False),
-    "Ridge, no trend": dict(use_trend=False, predict_change=False),
-    "Ridge, no trend, predict change": dict(use_trend=False, predict_change=True),
-}
-
-
-def report_weekly_orders(source_orders, start=PRED_START, end=PRED_END):
-    d = source_orders.copy()
-    d["ts"] = pd.to_datetime(d["order_purchase_timestamp"], errors="coerce")
-    d = d.dropna(subset=["ts"])
-    d = d[~d["order_status"].isin(["canceled", "unavailable"])]
-    d = d[(d.ts >= start) & (d.ts <= pd.Timestamp(end) + pd.Timedelta(days=1))]
-    weekly = d.set_index("ts").resample("W-SUN")["order_id"].count()
-    return weekly.iloc[1:-1].rename("orders")
-
-
-def report_make_features(weekly, lags=PRED_LAGS, use_trend=True):
-    features = pd.concat(
-        {f"lag{k}": weekly.shift(k) for k in range(1, lags + 1)}, axis=1
-    )
-    if use_trend:
-        features["trend"] = np.arange(len(weekly))
-    return pd.concat([weekly.rename("y"), features], axis=1).dropna()
-
-
-def report_backtest(weekly, n_test=12, lags=PRED_LAGS,
-                    use_trend=True, predict_change=False):
-    df = report_make_features(weekly, lags, use_trend)
-    cols = [c for c in df.columns if c != "y"]
-    lag_cols = [f"lag{k}" for k in range(1, lags + 1)]
-    rows = []
-    for i in range(len(df) - n_test, len(df)):
-        train, test = df.iloc[:i], df.iloc[[i]]
-        target = train.y - train.lag1 if predict_change else train.y
-        model = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(train[cols], target)
-        pred = float(model.predict(test[cols])[0])
-        if predict_change:
-            pred += float(test.lag1.iloc[0])
-        rows.append({
-            "week_ending": test.index[0],
-            "actual": float(test.y.iloc[0]),
-            "model": max(0.0, pred),
-            "last_week": float(test.lag1.iloc[0]),
-            "avg_4_weeks": float(test[lag_cols].mean(axis=1).iloc[0]),
-        })
-    return pd.DataFrame(rows).set_index("week_ending")
-
-
-def report_score(actual, predicted):
-    error = (actual - predicted).abs()
-    return error.mean(), (error / actual).mean() * 100
-
-
-prediction_error = None
-prediction_weekly = pd.Series(dtype=float)
-prediction_results = {}
+prediction_status = ""
 prediction_scores = pd.DataFrame()
+prediction_weekly = pd.Series(dtype=float)
 prediction_best_model = None
 prediction_best_backtest = pd.DataFrame()
-prediction_status = "Forecast evaluation is unavailable. Check the orders dataset and required columns."
 
-if orders is not None and {"order_purchase_timestamp", "order_status", "order_id"}.issubset(orders.columns):
-    try:
-        prediction_weekly = report_weekly_orders(orders)
-        if len(prediction_weekly) >= 30:
-            prediction_n_test = 12
-            prediction_results = {
-                name: report_backtest(prediction_weekly, prediction_n_test, **kwargs)
-                for name, kwargs in PRED_VARIANTS.items()
-            }
-            baseline = next(iter(prediction_results.values()))
-            score_rows = {
-                name: report_score(bt.actual, bt.model)
-                for name, bt in prediction_results.items()
-            }
-            score_rows["Same as last week"] = report_score(baseline.actual, baseline.last_week)
-            score_rows["4-week average"] = report_score(baseline.actual, baseline.avg_4_weeks)
-            prediction_scores = pd.DataFrame(
-                score_rows, index=["MAE (orders)", "MAPE (%)"]
-            ).T.round(1)
-            prediction_best_model = prediction_scores.loc[list(PRED_VARIANTS), "MAE (orders)"].idxmin()
-            prediction_best_backtest = prediction_results[prediction_best_model]
-            prediction_status = "Forecast evaluation completed using the same Ridge variants and walk-forward backtesting logic as the Prediction page."
-        else:
-            prediction_status = "Insufficient complete weekly history for the forecasting evaluation (at least 30 weeks required)."
-    except Exception as error:
-        prediction_error = str(error)
-        prediction_status = f"Forecast evaluation could not be completed: {prediction_error}"
+if source == "Local CSV":
+
+    def weekly_orders(df):
+
+        data = df.copy()
+
+        data["ts"] = pd.to_datetime(
+            data["order_purchase_timestamp"], errors="coerce"
+        )
+
+        data = data.dropna(subset=["ts"])
+
+        data = data[
+            ~data["order_status"].astype(str).str.lower().isin(
+                ["canceled", "unavailable"]
+            )
+        ]
+
+        data = data[
+            (data["ts"] >= "2017-01-01")
+            & (
+                data["ts"]
+                < pd.Timestamp("2018-08-31") + pd.Timedelta(days=1)
+            )
+        ]
+
+        weekly = (
+            data.set_index("ts")
+            .resample("W-SUN")["order_id"]
+            .count()
+        )
+
+        return weekly.iloc[1:-1].rename("orders")
+
+    def make_features(weekly, use_trend=True):
+
+        features = pd.concat(
+            {
+                f"lag{k}": weekly.shift(k)
+                for k in range(1, 5)
+            },
+            axis=1
+        )
+
+        if use_trend:
+            features["trend"] = np.arange(len(weekly))
+
+        return pd.concat(
+            [weekly.rename("y"), features], axis=1
+        ).dropna()
+
+    def backtest(weekly, use_trend, predict_change):
+
+        data = make_features(weekly, use_trend)
+
+        n_test = 12
+
+        if len(data) <= n_test:
+            raise ValueError("Insufficient weekly history.")
+
+        columns = [c for c in data.columns if c != "y"]
+        rows = []
+
+        for i in range(len(data) - n_test, len(data)):
+
+            train = data.iloc[:i]
+            test = data.iloc[[i]]
+
+            target = (
+                train["y"] - train["lag1"]
+                if predict_change else train["y"]
+            )
+
+            model = make_pipeline(
+                StandardScaler(),
+                Ridge(alpha=1.0)
+            )
+
+            model.fit(train[columns], target)
+
+            pred = float(model.predict(test[columns])[0])
+
+            if predict_change:
+                pred += float(test["lag1"].iloc[0])
+
+            rows.append({
+                "week_ending": test.index[0],
+                "actual": float(test["y"].iloc[0]),
+                "model": max(0, pred),
+                "last_week": float(test["lag1"].iloc[0]),
+                "avg_4_weeks": float(
+                    test[[f"lag{k}" for k in range(1, 5)]]
+                    .mean(axis=1).iloc[0]
+                )
+            })
+
+        return pd.DataFrame(rows).set_index("week_ending")
+
+    def score(actual, predicted):
+
+        actual = pd.Series(actual, dtype=float)
+        predicted = pd.Series(predicted, dtype=float)
+
+        mae = (actual - predicted).abs().mean()
+
+        valid = actual != 0
+
+        mape = (
+            (
+                (actual[valid] - predicted[valid]).abs()
+                / actual[valid]
+            ).mean() * 100
+            if valid.any() else np.nan
+        )
+
+        return mae, mape
+
+    if (
+        not orders.empty
+        and {
+            "order_purchase_timestamp",
+            "order_status",
+            "order_id"
+        }.issubset(orders.columns)
+    ):
+
+        try:
+
+            prediction_weekly = weekly_orders(orders)
+
+            if len(prediction_weekly) >= 30:
+
+                variants = {
+                    "Ridge + trend": (True, False),
+                    "Ridge, no trend": (False, False),
+                    "Ridge, no trend, predict change": (False, True)
+                }
+
+                results = {
+                    name: backtest(prediction_weekly, trend, change)
+                    for name, (trend, change) in variants.items()
+                }
+
+                base = next(iter(results.values()))
+
+                score_rows = {
+                    name: score(df["actual"], df["model"])
+                    for name, df in results.items()
+                }
+
+                score_rows["Same as last week"] = score(
+                    base["actual"], base["last_week"]
+                )
+
+                score_rows["4-week average"] = score(
+                    base["actual"], base["avg_4_weeks"]
+                )
+
+                prediction_scores = pd.DataFrame(
+                    score_rows,
+                    index=["MAE (orders)", "MAPE (%)"]
+                ).T.round(2)
+
+                prediction_best_model = prediction_scores.loc[
+                    list(variants), "MAE (orders)"
+                ].idxmin()
+
+                prediction_best_backtest = results[
+                    prediction_best_model
+                ]
+
+                prediction_status = (
+                    "Forecast evaluation completed using 12-week "
+                    "walk-forward testing on historical Olist data."
+                )
+
+            else:
+                prediction_status = (
+                    "Insufficient complete weekly history. "
+                    "At least 30 weeks are required."
+                )
+
+        except Exception as error:
+            prediction_status = (
+                f"Forecast evaluation could not be completed: {error}"
+            )
+
+    else:
+        prediction_status = (
+            "Forecast evaluation unavailable: required order columns missing."
+        )
+
 else:
-    prediction_status = "Forecast evaluation unavailable: required order columns are missing."
+
+    prediction_status = (
+        "Forecast results are loaded directly from Databricks Gold tables."
+    )
+
+    if not forecast_gold.empty:
+        prediction_scores = forecast_gold.copy()
+
+    if not predictions_gold.empty:
+        prediction_best_backtest = predictions_gold.copy()
+
 
 # =====================================================
-# REPORT OVERVIEW
+# 8. EXECUTIVE SUMMARY
 # =====================================================
 
+st.divider()
 st.header("1. Executive Summary")
 
-col1, col2, col3, col4 = st.columns(4)
+c1, c2, c3, c4 = st.columns(4)
 
-col1.metric(
-    "Datasets Available",
-    f"{dataset_count:,}"
-)
-
-col2.metric(
-    "Total Missing Values",
-    f"{total_missing:,}"
-)
-
-col3.metric(
-    "Duplicate Rows (excl. geolocation)",
+c1.metric("Datasets Analysed", f"{dataset_count:,}")
+c2.metric("Total Missing Values", f"{total_missing:,}")
+c3.metric(
+    "Duplicate Rows",
     f"{total_duplicates_business:,}"
 )
-
-col4.metric(
+c4.metric(
     "Total Orders",
     f"{total_orders:,}" if total_orders is not None else "N/A"
-)
-
-st.caption(
-    f"Data-quality scan: {total_missing:,} missing cells across all available datasets. "
-    f"The geolocation file contains {geolocation_duplicates:,} exact repeated rows; "
-    "these may represent repeated coordinates and are reported separately, not automatically treated as business-record errors."
 )
 
 if total_revenue is not None:
@@ -571,21 +1010,39 @@ if total_revenue is not None:
 
     c1, c2, c3 = st.columns(3)
 
-    c1.metric("Delivered Orders", f"{delivered_orders:,}")
-    c2.metric("Item-price Revenue", money(total_revenue))
-    c3.metric("Average Order Value", money(average_order_value))
-
-    st.caption(
-        "Revenue is calculated from delivered order-item prices only. "
-        "It excludes freight charges, discounts and other payment adjustments."
+    c1.metric(
+        "Delivered Orders",
+        f"{delivered_orders:,}"
     )
 
-else:
-    st.warning("Business metrics could not be calculated from the available datasets.")
+    c2.metric(
+        "Item-price Revenue",
+        money(total_revenue)
+    )
+
+    c3.metric(
+        "Average Order Value",
+        money(average_order_value)
+    )
+
+    if source == "Local CSV":
+        st.caption(
+            "Revenue is calculated from delivered order-item prices only. "
+            "It excludes freight, discounts and other payment adjustments."
+        )
+
+elif source == "Databricks":
+    st.info(
+        "Business totals are shown when the required order summary "
+        "columns are available in gold_order_summary."
+    )
+
+for note in business_notes:
+    st.warning(note)
 
 
 # =====================================================
-# BUSINESS REPORT
+# 9. BUSINESS ANALYTICS REPORT
 # =====================================================
 
 st.divider()
@@ -599,44 +1056,58 @@ if not monthly_revenue.empty:
         monthly_revenue.set_index("month")["revenue"]
     )
 
-    with st.expander("View monthly revenue data"):
-        st.dataframe(monthly_revenue, use_container_width=True)
+    st.dataframe(
+        monthly_revenue,
+        width="stretch",
+        hide_index=True
+    )
 
-    st.download_button(
+    download_csv(
         "Download Monthly Revenue CSV",
-        dataframe_csv(monthly_revenue),
-        file_name="SignalSure_Monthly_Revenue.csv",
-        mime="text/csv"
+        monthly_revenue,
+        "SignalSure_Monthly_Revenue.csv"
     )
 
 if not state_performance.empty:
 
-    st.subheader("Top 10 States by Delivered Item-price Revenue")
-    top_states = state_performance.head(10).copy()
+    st.subheader("Top 10 States by Revenue")
+
     st.bar_chart(
-        top_states.set_index("customer_state")["revenue"],
+        state_performance.head(10).set_index("customer_state")["revenue"],
         horizontal=True
     )
-    st.caption("The chart shows the ten highest-revenue states. The table below retains all available states.")
+
     st.dataframe(
         state_performance,
-        use_container_width=True,
+        width="stretch",
         hide_index=True
     )
 
-    st.download_button(
+    download_csv(
         "Download State Performance CSV",
-        dataframe_csv(state_performance),
-        file_name="SignalSure_State_Performance.csv",
-        mime="text/csv"
+        state_performance,
+        "SignalSure_State_Performance.csv"
     )
 
-for note in business_notes:
-    st.warning(note)
+if source == "Databricks" and not payments.empty:
+
+    st.subheader("Payment Analysis")
+
+    st.dataframe(
+        payments,
+        width="stretch",
+        hide_index=True
+    )
+
+    download_csv(
+        "Download Payment Analysis CSV",
+        payments,
+        "SignalSure_Payment_Analysis.csv"
+    )
 
 
 # =====================================================
-# DATA QUALITY REPORT
+# 10. DATA QUALITY REPORT
 # =====================================================
 
 st.divider()
@@ -646,30 +1117,34 @@ if not quality_df.empty:
 
     st.dataframe(
         quality_df,
-        use_container_width=True,
+        width="stretch",
         hide_index=True
     )
 
-    st.download_button(
+    download_csv(
         "Download Data Quality CSV",
-        dataframe_csv(quality_df),
-        file_name="SignalSure_Data_Quality.csv",
-        mime="text/csv"
+        quality_df,
+        "SignalSure_Data_Quality.csv"
     )
 
-    st.caption(
-        "Missing Cells (%) = missing cells divided by total cells in that dataset. "
-        "Duplicate Rows (%) = exact duplicated rows divided by total rows. "
-        "Repeated geolocation records may be legitimate coordinate repetitions. "
-        "These diagnostic percentages are not the Data Trust Score calculated in the Data Quality module."
-    )
+    if source == "Local CSV":
+        st.caption(
+            "Missing Cells (%) is missing cells divided by total cells. "
+            "Duplicate Rows (%) is exact duplicate rows divided by total rows. "
+            "These diagnostic percentages are not the Data Trust Score."
+        )
+    else:
+        st.caption(
+            "Databricks quality figures are read from gold_data_quality. "
+            "Trust scores are displayed when provided by the Gold table."
+        )
 
 else:
-    st.warning("No datasets could be analysed.")
+    st.warning("No data quality results are available for this source.")
 
 
 # =====================================================
-# ANOMALY REPORT
+# 11. ANOMALY DETECTION REPORT
 # =====================================================
 
 st.divider()
@@ -679,23 +1154,28 @@ if not anomaly_df.empty:
 
     st.dataframe(
         anomaly_df,
-        use_container_width=True,
+        width="stretch",
         hide_index=True
     )
 
-    st.download_button(
-        "Download Anomaly Summary CSV",
-        dataframe_csv(anomaly_df),
-        file_name="SignalSure_Anomaly_Report.csv",
-        mime="text/csv"
+    download_csv(
+        "Download Anomaly Report CSV",
+        anomaly_df,
+        "SignalSure_Anomaly_Report.csv"
     )
 
 for note in anomaly_notes:
     st.info(note)
 
+if source == "Local CSV":
+    st.caption(
+        "The IQR method identifies statistical outliers. "
+        "An unusual payment is not confirmed fraud."
+    )
+
 
 # =====================================================
-# PREDICTION REPORT
+# 12. PREDICTIVE ANALYTICS REPORT
 # =====================================================
 
 st.divider()
@@ -704,51 +1184,58 @@ st.header("5. Predictive Analytics Report")
 st.info(prediction_status)
 
 if not prediction_scores.empty:
-    p1, p2, p3 = st.columns(3)
-    p1.metric("Historical Weeks", f"{len(prediction_weekly):,}")
-    p2.metric("Test Weeks", "12")
-    p3.metric("Best Ridge Variant (lowest MAE)", prediction_best_model)
 
-    st.subheader("Model Performance Comparison")
-    st.dataframe(prediction_scores, use_container_width=True)
+    st.subheader("Forecast Model Performance")
+
+    st.dataframe(
+        prediction_scores,
+        width="stretch",
+        hide_index=True
+    )
+
+    download_csv(
+        "Download Forecast Metrics CSV",
+        prediction_scores.reset_index(names="Model"),
+        "SignalSure_Forecast_Metrics.csv"
+    )
+
+if not prediction_best_backtest.empty:
+
+    st.subheader("Weekly Predictions")
+
+    st.dataframe(
+        prediction_best_backtest,
+        width="stretch",
+        hide_index=True
+    )
+
+    download_csv(
+        "Download Weekly Predictions CSV",
+        prediction_best_backtest.reset_index(),
+        "SignalSure_Weekly_Predictions.csv"
+    )
+
+if source == "Local CSV" and prediction_best_model:
     st.caption(
-        "MAE is the average absolute error in orders. MAPE is the average absolute percentage error. "
-        "The lowest-MAE variant is selected from these test weeks; this is a descriptive comparison, "
+        f"Best Ridge variant by MAE on the test weeks: "
+        f"{prediction_best_model}. This is a descriptive comparison, "
         "not an independent final holdout estimate."
-    )
-
-    st.subheader("Actual vs Predicted Weekly Orders")
-    chart_df = prediction_best_backtest[["actual", "model", "last_week"]].rename(
-        columns={"model": "Predicted", "actual": "Actual", "last_week": "Same as last week"}
-    )
-    st.line_chart(chart_df)
-
-    prediction_download = prediction_best_backtest.copy().round(1)
-    prediction_download.index = prediction_download.index.strftime("%Y-%m-%d")
-    prediction_download.index.name = "Week ending"
-    st.dataframe(prediction_download, use_container_width=True)
-    st.download_button(
-        "Download Prediction Evaluation CSV",
-        dataframe_csv(prediction_download.reset_index()),
-        file_name="SignalSure_Prediction_Evaluation.csv",
-        mime="text/csv"
     )
 
 
 # =====================================================
-# COMBINED REPORT DATA
+# 13. EXECUTIVE SUMMARY CSV
 # =====================================================
 
 st.divider()
 st.header("6. Download Reports")
 
-summary_rows = [
-    ["Report Metric", "Value"],
-    ["Report Generated", datetime.now().strftime("%d-%m-%Y %H:%M")],
+summary_df = pd.DataFrame([
+    ["Report Generated", generated_at.strftime("%d-%m-%Y %H:%M")],
+    ["Data Source", source],
     ["Datasets Analysed", dataset_count],
     ["Total Missing Values", total_missing],
-    ["Exact Duplicate Rows (excluding geolocation)", total_duplicates_business],
-    ["Repeated Geolocation Rows (reported separately)", geolocation_duplicates],
+    ["Duplicate Rows", total_duplicates_business],
     [
         "Total Unique Orders",
         total_orders if total_orders is not None else "Not available"
@@ -759,30 +1246,29 @@ summary_rows = [
     ],
     [
         "Delivered Item-price Revenue",
-        money(total_revenue) if total_revenue is not None else "Not available"
+        money(total_revenue)
     ],
     [
         "Average Order Value",
         money(average_order_value)
-        if average_order_value is not None else "Not available"
     ]
-]
+], columns=["Report Metric", "Value"])
 
-summary_df = pd.DataFrame(
-    summary_rows[1:],
-    columns=summary_rows[0]
+st.dataframe(
+    summary_df,
+    width="stretch",
+    hide_index=True
 )
 
-st.download_button(
+download_csv(
     "Download Executive Summary CSV",
-    dataframe_csv(summary_df),
-    file_name="SignalSure_Executive_Summary.csv",
-    mime="text/csv"
+    summary_df,
+    "SignalSure_Executive_Summary.csv"
 )
 
 
 # =====================================================
-# PDF REPORT GENERATION
+# 14. PROFESSIONAL PDF REPORT
 # =====================================================
 
 def generate_pdf_report():
@@ -796,329 +1282,357 @@ def generate_pdf_report():
         leftMargin=17 * mm,
         topMargin=19 * mm,
         bottomMargin=20 * mm,
-        title="SignalSure AI - E-Commerce Business Intelligence & Data Trust Report",
+        title="SignalSure AI - Business Intelligence and Data Trust Report",
         author="SignalSure AI"
     )
 
     styles = getSampleStyleSheet()
 
     title_style = ParagraphStyle(
-        "ReportTitle",
+        "SignalTitle",
         parent=styles["Title"],
         fontName="Helvetica-Bold",
-        fontSize=23,
-        leading=28,
+        fontSize=22,
+        leading=27,
         alignment=TA_CENTER,
         textColor=colors.HexColor("#17365D"),
-        spaceAfter=7
+        spaceAfter=8
     )
 
     subtitle_style = ParagraphStyle(
-        "ReportSubtitle",
+        "SignalSubtitle",
         parent=styles["Normal"],
         fontSize=9,
         leading=13,
         alignment=TA_CENTER,
         textColor=colors.HexColor("#526477"),
-        spaceAfter=8
+        spaceAfter=7
     )
 
     section_style = ParagraphStyle(
-        "SectionHeading",
+        "SignalSection",
         parent=styles["Heading2"],
         fontName="Helvetica-Bold",
-        fontSize=13,
-        leading=16,
+        fontSize=12,
+        leading=15,
         textColor=colors.HexColor("#17365D"),
         spaceBefore=12,
-        spaceAfter=7,
-        keepWithNext=True
-    )
-
-    subheading_style = ParagraphStyle(
-        "ReportSubheading",
-        parent=styles["Heading3"],
-        fontName="Helvetica-Bold",
-        fontSize=10,
-        leading=13,
-        textColor=colors.HexColor("#2874A6"),
-        spaceBefore=8,
-        spaceAfter=5,
-        keepWithNext=True
+        spaceAfter=7
     )
 
     body_style = ParagraphStyle(
-        "ReportBody",
+        "SignalBody",
         parent=styles["BodyText"],
-        fontName="Helvetica",
         fontSize=8.5,
         leading=12,
         textColor=colors.HexColor("#263445"),
         spaceAfter=6
     )
 
-    small_note_style = ParagraphStyle(
-        "ReportNote",
+    note_style = ParagraphStyle(
+        "SignalNote",
         parent=body_style,
         fontSize=7.5,
-        leading=10,
-        textColor=colors.HexColor("#526477")
+        leading=10
     )
 
-    def add_chart(title, labels, series, series_names):
-        """Create a compact vector line chart for the PDF."""
-        if not labels or not series or not any(len(values) for values in series):
-            return
+    elements = []
 
-        drawing = Drawing(480, 205)
-        chart = HorizontalLineChart()
-        chart.x = 48
-        chart.y = 43
-        chart.width = 405
-        chart.height = 135
-        chart.data = [list(values) for values in series]
-        chart.categoryAxis.categoryNames = list(labels)
-        chart.categoryAxis.labels.fontName = "Helvetica"
-        chart.categoryAxis.labels.fontSize = 6
-        chart.categoryAxis.labels.angle = 35
-        chart.categoryAxis.labels.dx = -3
-        chart.categoryAxis.labels.dy = -8
-        chart.valueAxis.labels.fontName = "Helvetica"
-        chart.valueAxis.labels.fontSize = 7
-        chart.valueAxis.labels.fillColor = colors.HexColor("#526477")
-        chart.valueAxis.strokeColor = colors.HexColor("#AAB7C4")
-        chart.categoryAxis.strokeColor = colors.HexColor("#AAB7C4")
-        chart.valueAxis.gridStrokeColor = colors.HexColor("#E5EAF0")
-        chart.valueAxis.visibleGrid = 1
-        chart.lines[0].strokeColor = colors.HexColor("#2874A6")
-        chart.lines[0].strokeWidth = 2
-        if len(series) > 1:
-            chart.lines[1].strokeColor = colors.HexColor("#E67E22")
-            chart.lines[1].strokeWidth = 1.8
-        if len(series) > 2:
-            chart.lines[2].strokeColor = colors.HexColor("#7F8C8D")
-            chart.lines[2].strokeWidth = 1.4
-        drawing.add(chart)
+    def add_table(data, widths=None):
 
-        legend_text = "   |   ".join(series_names)
-        drawing.add(String(
-            48, 190, legend_text,
-            fontName="Helvetica", fontSize=7,
-            fillColor=colors.HexColor("#526477")
-        ))
-        return [Paragraph(title, subheading_style), drawing, Spacer(1, 5)]
-
-    def add_page_footer(canvas, doc):
-        canvas.saveState()
-        page_width, _ = A4
-        canvas.setStrokeColor(colors.HexColor("#D9E2F3"))
-        canvas.setLineWidth(0.6)
-        canvas.line(17 * mm, 14 * mm, page_width - 17 * mm, 14 * mm)
-        canvas.setFont("Helvetica", 7)
-        canvas.setFillColor(colors.HexColor("#64748B"))
-        canvas.drawString(17 * mm, 9 * mm, "SignalSure AI  |  E-Commerce Data Trust & Analytics")
-        canvas.drawRightString(page_width - 17 * mm, 9 * mm, f"Page {doc.page}")
-        canvas.restoreState()
-
-    def add_pdf_table(elements, data, widths=None):
         table = Table(
             data,
             colWidths=widths,
             repeatRows=1,
-            hAlign="LEFT",
-            splitByRow=1
+            hAlign="LEFT"
         )
+
         table.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#17365D")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
             ("FONTNAME", (0, 1), (-1, -1), "Helvetica"),
             ("FONTSIZE", (0, 0), (-1, -1), 7.5),
-            ("LEADING", (0, 0), (-1, -1), 9),
             ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D9E2F3")),
             ("ROWBACKGROUNDS", (0, 1), (-1, -1), [
-                colors.white, colors.HexColor("#F2F6FA")
+                colors.white,
+                colors.HexColor("#F2F6FA")
             ]),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("LEFTPADDING", (0, 0), (-1, -1), 6),
             ("RIGHTPADDING", (0, 0), (-1, -1), 6),
             ("TOPPADDING", (0, 0), (-1, -1), 5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5)
         ]))
+
         elements.append(table)
-        elements.append(Spacer(1, 7))
+        elements.append(Spacer(1, 8))
 
-    elements = []
+    def add_footer(canvas, doc):
 
-    # Cover heading and report metadata
-    elements.append(Spacer(1, 8))
+        canvas.saveState()
+
+        page_width, _ = A4
+
+        canvas.setStrokeColor(colors.HexColor("#D9E2F3"))
+        canvas.line(
+            17 * mm, 14 * mm,
+            page_width - 17 * mm, 14 * mm
+        )
+
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.HexColor("#64748B"))
+
+        canvas.drawString(
+            17 * mm, 9 * mm,
+            "SignalSure AI | E-Commerce Data Trust & Analytics"
+        )
+
+        canvas.drawRightString(
+            page_width - 17 * mm, 9 * mm,
+            f"Page {doc.page}"
+        )
+
+        canvas.restoreState()
+
+    # Cover
+    elements.append(Spacer(1, 12))
     elements.append(Paragraph("SIGNALSURE AI", title_style))
+
     elements.append(Paragraph(
         "E-Commerce Business Intelligence &amp; Data Trust Report",
         subtitle_style
     ))
+
     elements.append(Paragraph(
-        f"Generated on: {datetime.now().strftime('%d %B %Y, %I:%M %p')}",
+        f"Generated: {generated_at.strftime('%d %B %Y, %I:%M %p')}",
         subtitle_style
     ))
-    elements.append(Spacer(1, 5))
 
-    # 1. Executive summary
+    elements.append(Paragraph(
+        f"Data Source: {source}",
+        subtitle_style
+    ))
+
+    # Executive summary
     elements.append(Paragraph("1. Executive Summary", section_style))
+
     elements.append(Paragraph(
         "This report consolidates business performance, data quality, "
         "payment anomaly and predictive analytics findings from the "
-        "available Olist e-commerce datasets.",
+        "selected SignalSure AI data source.",
         body_style
     ))
-    add_pdf_table(elements, summary_rows, [83 * mm, 87 * mm])
 
-    # 2. Business analytics
+    summary_table = [
+        ["Report Metric", "Value"]
+    ] + summary_df.values.tolist()
+
+    add_table(elements, summary_table, [83 * mm, 87 * mm])
+
+    # Business analytics
     elements.append(Paragraph("2. Business Analytics", section_style))
+
     if business_metrics:
-        add_pdf_table(elements, business_metrics, [83 * mm, 87 * mm])
+        add_table(elements, business_metrics, [83 * mm, 87 * mm])
     else:
         elements.append(Paragraph(
-            "Business analytics could not be calculated because the required "
-            "source datasets or columns were unavailable.", body_style
-        ))
-
-    if not monthly_revenue.empty:
-        month_labels = monthly_revenue["month"].astype(str).tolist()
-        revenue_values = pd.to_numeric(monthly_revenue["revenue"], errors="coerce").fillna(0).tolist()
-        chart_flowables = add_chart(
-            "Monthly Revenue Trend",
-            month_labels,
-            [revenue_values],
-            ["Delivered item-price revenue (R$)"]
-        )
-        if chart_flowables:
-            elements.extend(chart_flowables)
-
-        monthly_table = [["Month", "Revenue"]]
-        for _, row in monthly_revenue.iterrows():
-            monthly_table.append([str(row["month"]), money(row["revenue"])])
-        add_pdf_table(elements, monthly_table, [83 * mm, 87 * mm])
-
-    if not state_performance.empty:
-        elements.append(Paragraph("Top 10 States by Revenue", subheading_style))
-        state_table = [["State", "Delivered Orders", "Revenue"]]
-        for _, row in state_performance.head(10).iterrows():
-            state_table.append([
-                str(row["customer_state"]),
-                f"{int(row['delivered_orders']):,}",
-                money(row["revenue"])
-            ])
-        add_pdf_table(elements, state_table, [45 * mm, 55 * mm, 70 * mm])
-
-    # 3. Data quality
-    elements.append(Paragraph("3. Data Quality Assessment", section_style))
-    if not quality_df.empty:
-        quality_table = [["Dataset", "Rows", "Missing", "Duplicates"]]
-        for _, row in quality_df.iterrows():
-            quality_table.append([
-                str(row["Dataset"]).replace("_dataset.csv", ""),
-                f"{int(row['Rows']):,}",
-                f"{int(row['Missing Values']):,}",
-                f"{int(row['Exact Duplicate Rows']):,}"
-            ])
-        add_pdf_table(elements, quality_table, [75 * mm, 30 * mm, 35 * mm, 30 * mm])
-        elements.append(Paragraph(
-            "Repeated geolocation rows are reported separately because "
-            "repeated coordinates are not automatically data errors.",
-            small_note_style
-        ))
-    else:
-        elements.append(Paragraph("No dataset quality information was available.", body_style))
-
-    # Keep the anomaly and forecasting results together as a final analysis section.
-    elements.append(PageBreak())
-
-    # 4. Anomaly detection
-    elements.append(Paragraph("4. Anomaly Detection", section_style))
-    if anomaly_metrics:
-        add_pdf_table(elements, anomaly_metrics, [83 * mm, 87 * mm])
-        elements.append(Paragraph(
-            "Interpretation: The IQR method identifies statistical outliers. "
-            "An unusual payment is not proof of fraud and requires further investigation.",
-            small_note_style
-        ))
-    else:
-        elements.append(Paragraph(
-            "Anomaly analysis was unavailable because the required payment data was missing.",
+            "Business metrics were unavailable from the selected source "
+            "or the required columns were not found.",
             body_style
         ))
 
-    # 5. Predictive analytics
-    elements.append(Paragraph("5. Predictive Analytics", section_style))
-    elements.append(Paragraph(prediction_status, body_style))
-    if not prediction_scores.empty:
-        prediction_table = [["Model / Baseline", "MAE (orders)", "MAPE (%)"]]
-        for model_name, row in prediction_scores.iterrows():
-            prediction_table.append([
-                str(model_name),
-                f"{row['MAE (orders)']:.1f}",
-                f"{row['MAPE (%)']:.1f}"
-            ])
-        add_pdf_table(elements, prediction_table, [80 * mm, 45 * mm, 45 * mm])
-
-        pred_labels = [date.strftime("%d %b") for date in prediction_best_backtest.index]
-        actual_values = prediction_best_backtest["actual"].astype(float).tolist()
-        predicted_values = prediction_best_backtest["model"].astype(float).tolist()
-        baseline_values = prediction_best_backtest["last_week"].astype(float).tolist()
-        chart_flowables = add_chart(
-            "Actual vs Predicted Weekly Orders",
-            pred_labels,
-            [actual_values, predicted_values, baseline_values],
-            ["Actual", "Predicted", "Same as last week"]
-        )
-        if chart_flowables:
-            elements.extend(chart_flowables)
+    if not monthly_revenue.empty:
 
         elements.append(Paragraph(
-            f"Best Ridge variant by MAE on the selected 12 test weeks: "
-            f"{prediction_best_model}. Each prediction is evaluated one week ahead "
-            "using only earlier observations. MAE is measured in orders; MAPE is a percentage.",
-            small_note_style
+            "Monthly Revenue Trend",
+            styles["Heading3"]
         ))
+
+        monthly_table = [["Month", "Revenue"]]
+
+        for _, row in monthly_revenue.iterrows():
+            monthly_table.append([
+                str(row["month"]),
+                money(row["revenue"])
+            ])
+
+        add_table(elements, monthly_table, [83 * mm, 87 * mm])
+
+    if not state_performance.empty:
+
+        elements.append(Paragraph(
+            "State Performance",
+            styles["Heading3"]
+        ))
+
+        state_table = [
+            ["State", "Delivered Orders", "Revenue"]
+        ]
+
+        for _, row in state_performance.head(10).iterrows():
+            state_table.append([
+                str(row["customer_state"]),
+                (
+                    f"{int(row['delivered_orders']):,}"
+                    if pd.notna(row["delivered_orders"]) else "N/A"
+                ),
+                money(row["revenue"])
+            ])
+
+        add_table(
+            elements,
+            state_table,
+            [45 * mm, 55 * mm, 70 * mm]
+        )
+
+    # Data quality
+    elements.append(Paragraph(
+        "3. Data Quality Assessment",
+        section_style
+    ))
+
+    if not quality_df.empty:
+
+        quality_export = quality_df.copy().fillna("N/A")
+
+        quality_table = [
+            [str(c) for c in quality_export.columns]
+        ]
+
+        for row in quality_export.head(30).values.tolist():
+            quality_table.append([
+                str(value)[:45] for value in row
+            ])
+
+        add_table(elements, quality_table)
+
     else:
         elements.append(Paragraph(
-            "Model comparison metrics were not available for this report.", body_style
+            "No data quality information was available.",
+            body_style
         ))
 
-    # 6. Methodology and limitations
-    elements.append(Paragraph("6. Methodology &amp; Limitations", section_style))
+    # Anomaly detection
     elements.append(Paragraph(
-        "Business revenue is calculated as the sum of order-item prices for "
-        "delivered orders. It is not equivalent to total cash collected or "
-        "accounting revenue. Data quality counts represent the currently "
-        "available raw CSV files. Repeated geolocation rows are shown separately "
-        "because repeated coordinates are not automatically errors. Payment "
-        "anomalies are statistical outliers identified using the IQR rule, not "
-        "confirmed fraud. Forecast evaluation uses historical Olist data "
-        "(2017-2018), 12 test weeks and walk-forward testing; results are estimates "
-        "and may not generalise to future periods. No raw dataset is modified "
-        "by this reporting page.",
+        "4. Anomaly Detection",
+        section_style
+    ))
+
+    if anomaly_metrics:
+        add_table(elements, anomaly_metrics, [83 * mm, 87 * mm])
+
+    else:
+        elements.append(Paragraph(
+            "Anomaly analysis was unavailable for this data source.",
+            body_style
+        ))
+
+    elements.append(Paragraph(
+        "Statistical outliers are not confirmed fraud. "
+        "They require further investigation.",
+        note_style
+    ))
+
+    # Predictive analytics
+    elements.append(Paragraph(
+        "5. Predictive Analytics",
+        section_style
+    ))
+
+    elements.append(Paragraph(
+        prediction_status,
+        body_style
+    ))
+
+    if not prediction_scores.empty:
+
+        score_table = [
+            ["Model / Metric"] +
+            [str(c) for c in prediction_scores.columns]
+        ]
+
+        for index, row in prediction_scores.iterrows():
+            score_table.append(
+                [str(index)] +
+                [
+                    (
+                        f"{value:.2f}"
+                        if isinstance(value, (int, float, np.number))
+                        and pd.notna(value)
+                        else str(value)
+                    )
+                    for value in row.values
+                ]
+            )
+
+        add_table(elements, score_table)
+
+    if not prediction_best_backtest.empty:
+
+        pred_table = [
+            [str(c) for c in prediction_best_backtest.columns]
+        ]
+
+        for row in prediction_best_backtest.head(30).values.tolist():
+            pred_table.append([
+                (
+                    f"{value:.2f}"
+                    if isinstance(value, (int, float, np.number))
+                    else str(value)
+                )
+                for value in row
+            ])
+
+        add_table(elements, pred_table)
+
+    # Methodology
+    elements.append(Paragraph(
+        "6. Methodology &amp; Limitations",
+        section_style
+    ))
+
+    elements.append(Paragraph(
+        "Local CSV business revenue is calculated from delivered order-item "
+        "prices. Databricks reports use the available Gold tables and their "
+        "precomputed results. Data quality and anomaly results are reported "
+        "from the selected source. Forecast evaluation uses historical Olist "
+        "data where local order-level records are available. Databricks "
+        "forecast results are read from the Gold forecast tables. Statistical "
+        "payment outliers are not proof of fraud. The reporting page does "
+        "not modify original raw datasets or write to Databricks tables.",
         body_style
     ))
 
     document.build(
         elements,
-        onFirstPage=add_page_footer,
-        onLaterPages=add_page_footer
+        onFirstPage=add_footer,
+        onLaterPages=add_footer
     )
 
     buffer.seek(0)
     return buffer.getvalue()
 
 
-if st.button("Generate Professional PDF Report", type="primary"):
+# =====================================================
+# 15. PDF DOWNLOAD
+# =====================================================
+
+st.divider()
+st.subheader("Professional PDF Report")
+
+if st.button(
+    "Generate Professional PDF Report",
+    type="primary"
+):
 
     try:
-        with st.spinner("Generating your PDF report..."):
+
+        with st.spinner("Generating PDF report..."):
+
             pdf_bytes = generate_pdf_report()
 
-        st.success("PDF report generated successfully!")
+        st.success("PDF report generated successfully.")
 
         st.download_button(
             "📥 Download SignalSure AI PDF Report",
@@ -1135,9 +1649,12 @@ if st.button("Generate Professional PDF Report", type="primary"):
         st.error(f"PDF generation failed: {error}")
 
 
+# =====================================================
+# 16. FOOTER
+# =====================================================
+
 st.divider()
 
 st.caption(
-    "SignalSure AI | Automated Reporting Module | "
-    "Reports are based on the datasets currently available."
+    f"SignalSure AI | Automated Reporting Module | Source: {source}"
 )
