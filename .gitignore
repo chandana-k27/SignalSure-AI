@@ -21,6 +21,13 @@ __pycache__/
 .ipynb_checkpoints/
 .pytest_cache/
 
-
+/streamlit/
 .DS_Store
 Thumbs.db
+# Local datasets and temporary archives
+data/
+*.zip
+
+# Local test files
+test_connection.py
+test_streamlit_databricks.py

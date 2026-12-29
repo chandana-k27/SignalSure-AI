@@ -1,0 +1,2 @@
+from power_bi_analytics import render_power_bi_analytics
+render_power_bi_analytics()
