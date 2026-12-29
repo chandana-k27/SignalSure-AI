@@ -1,214 +1,123 @@
+"""Central data access for SignalSure AI (Databricks Gold + optional CSV)."""
+from __future__ import annotations
 
 from pathlib import Path
+from functools import lru_cache
 import pandas as pd
 import streamlit as st
 
+from utils.databricks_connection import read_sql, quote_identifier
 
-# ==========================================
-# SIGNALSURE AI - DATA LOADER
-# ==========================================
-
-# Project directory
-BASE_DIR = Path(__file__).resolve().parent.parent
-
-# Data directories
+BASE_DIR = Path(__file__).resolve().parents[1]
 RAW_DATA_DIR = BASE_DIR / "data" / "raw"
 PROCESSED_DATA_DIR = BASE_DIR / "data" / "processed"
 
+# The two-part names match the project's existing SQL usage:
+# SELECT * FROM signalsure_ai.gold_monthly_sales
+DEFAULT_GOLD_TABLES = [
+    "gold_order_summary",
+    "gold_monthly_sales",
+    "gold_category_performance",
+    "gold_state_performance",
+    "gold_payment_analysis",
+    "gold_review_analysis",
+    "gold_data_quality",
+    "gold_payment_anomalies",
+    "gold_forecast_metrics",
+    "gold_weekly_predictions",
+]
 
-# ==========================================
-# CREATE REQUIRED DIRECTORIES
-# ==========================================
-
-def create_data_directories():
-    """Create data folders if they do not exist."""
-
-    RAW_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    PROCESSED_DATA_DIR.mkdir(parents=True, exist_ok=True)
-
-
-# ==========================================
-# GET AVAILABLE DATASETS
-# ==========================================
-
-def get_available_datasets():
-    """Return all CSV datasets stored in raw data."""
-
-    create_data_directories()
-
-    return sorted([
-        file.name
-        for file in RAW_DATA_DIR.glob("*.csv")
-        if file.is_file()
-    ])
-
-
-# ==========================================
-# LOAD CSV DATASET
-# ==========================================
-
-def load_dataset(file_name):
-    """Load a CSV dataset from the raw data folder."""
-
-    create_data_directories()
-
-    file_path = RAW_DATA_DIR / Path(file_name).name
-
-    if not file_path.is_file() or file_path.suffix.lower() != ".csv":
-        raise FileNotFoundError(
-            f"Dataset not found: {file_name}"
-        )
-
-    try:
-        return pd.read_csv(file_path, low_memory=False)
-
-    except Exception as error:
-        raise ValueError(
-            f"Unable to read {file_name}: {error}"
-        ) from error
-
-
-# ==========================================
-# SAVE UPLOADED DATASETS
-# ==========================================
-
-def save_uploaded_files(uploaded_files):
-    """Save uploaded CSV files into the raw data folder."""
-
-    create_data_directories()
-
-    saved_files = []
-
-    for uploaded_file in uploaded_files:
-
-        if not uploaded_file.name.lower().endswith(".csv"):
-            continue
-
-        file_name = Path(uploaded_file.name).name
-        file_path = RAW_DATA_DIR / file_name
-
-        try:
-            uploaded_file.seek(0)
-
-            # Validate CSV before saving
-            df = pd.read_csv(
-                uploaded_file,
-                low_memory=False
-            )
-
-            if df.empty:
-                continue
-
-            df.to_csv(file_path, index=False)
-
-            saved_files.append(file_name)
-
-        except Exception as error:
-            st.error(
-                f"Error processing {file_name}: {error}"
-            )
-
-    return saved_files
-
-
-# ==========================================
-# LOAD STREAMLIT UPLOAD DIRECTLY
-# ==========================================
-
-def load_uploaded_csv(uploaded_file):
-    """Read an uploaded CSV without saving it."""
-
-    try:
-        uploaded_file.seek(0)
-
-        return pd.read_csv(
-            uploaded_file,
-            low_memory=False
-        )
-
-    except Exception as error:
-        raise ValueError(
-            f"Could not load uploaded CSV: {error}"
-        ) from error
-
-
-# ==========================================
-# DATASET INFORMATION
-# ==========================================
-
-def get_dataset_summary(df):
-    """Generate basic dataset statistics."""
-
-    return {
-        "rows": int(df.shape[0]),
-        "columns": int(df.shape[1]),
-        "missing_values": int(df.isnull().sum().sum()),
-        "duplicate_rows": int(df.duplicated().sum()),
-        "memory_usage_mb": round(
-            df.memory_usage(deep=True).sum() / (1024 ** 2),
-            2
-        )
-    }
-
-
-# ==========================================
-# SAVE PROCESSED DATA
-# ==========================================
-
-def save_processed_dataset(df, file_name):
-    """Save cleaned data into processed folder."""
-
-    create_data_directories()
-
-    safe_name = Path(file_name).stem + ".csv"
-    file_path = PROCESSED_DATA_DIR / safe_name
-
-    df.to_csv(file_path, index=False)
-
-    return file_path
-
-
-# Initialize folders
-create_data_directories()
-
-# ==========================================
-# DATABRICKS GOLD DATA LOADER
-# ==========================================
-
-from utils.databricks_connection import read_sql
-
-GOLD_TABLES = {
-    "Order Summary": "gold_order_summary",
-    "Monthly Sales": "gold_monthly_sales",
-    "Category Performance": "gold_category_performance",
-    "State Performance": "gold_state_performance",
-    "Payment Analysis": "gold_payment_analysis",
-    "Review Analysis": "gold_review_analysis",
-    "Data Quality": "gold_data_quality",
-    "Payment Anomalies": "gold_payment_anomalies",
-    "Forecast Metrics": "gold_forecast_metrics",
-    "Weekly Predictions": "gold_weekly_predictions",
+# Compatibility aliases for pages that request common raw Olist filenames.
+# These aliases return the closest prepared Gold output; raw-only columns may
+# not exist in the Gold table, so page calculations must use available columns.
+ALIASES = {
+    "olist_orders_dataset.csv": "gold_order_summary",
+    "olist_order_payments_dataset.csv": "gold_payment_analysis",
+    "olist_order_reviews_dataset.csv": "gold_review_analysis",
+    "olist_order_items_dataset.csv": "gold_order_summary",
 }
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def load_gold_table(table_name):
-    """Load an approved Gold table from Databricks."""
-
-    if table_name not in GOLD_TABLES.values():
-        raise ValueError(f"Unknown Gold table: {table_name}")
-
-    query = f"SELECT * FROM workspace.signalsure_ai.{table_name}"
-
+def _db_cfg():
     try:
-        return read_sql(query)
+        cfg = st.secrets["databricks"]
+        return {
+            "catalog": str(cfg.get("catalog", "signalsure_ai")).strip(),
+            "schema": str(cfg.get("schema", "")).strip(),
+        }
+    except Exception:
+        return {"catalog": "signalsure_ai", "schema": ""}
 
-    except Exception as error:
-        raise RuntimeError(
-            f"Unable to load Databricks table {table_name}: {error}"
-        ) from error
+
+def _qualified_table(table_name: str) -> str:
+    name = ALIASES.get(table_name, table_name)
+    if name.endswith(".csv"):
+        name = Path(name).stem
+    if "." in name:
+        return quote_identifier(name)
+    cfg = _db_cfg()
+    parts = [cfg["catalog"]]
+    if cfg["schema"]:
+        parts.append(cfg["schema"])
+    parts.append(name)
+    return quote_identifier(".".join(parts))
 
 
-def get_available_gold_tables():
-    """Return available SignalSure AI Gold table names."""
-    return list(GOLD_TABLES.values())
+@st.cache_data(ttl=300, show_spinner=False)
+def load_gold_table(table_name: str) -> pd.DataFrame:
+    """Load a Gold table from Databricks. Cached for five minutes."""
+    table = _qualified_table(table_name)
+    return read_sql(f"SELECT * FROM {table}")
+
+
+def get_available_gold_tables() -> list[str]:
+    """Return the configured Gold tables that are actually queryable."""
+    available = []
+    for table in DEFAULT_GOLD_TABLES:
+        try:
+            load_gold_table(table)
+            available.append(table)
+        except Exception:
+            # One missing table must not prevent the rest of the app loading.
+            continue
+    return available
+
+
+def get_available_datasets() -> list[str]:
+    """List local CSVs plus known Gold tables, without requiring uploads."""
+    local = sorted(p.name for p in RAW_DATA_DIR.glob("*.csv")) if RAW_DATA_DIR.exists() else []
+    # Keep this lightweight: do not query every Gold table during page startup.
+    return list(dict.fromkeys(local + DEFAULT_GOLD_TABLES))
+
+
+def load_dataset(file_name: str) -> pd.DataFrame:
+    """Load a local CSV when present; otherwise load the mapped Gold table."""
+    candidate = Path(file_name)
+    if candidate.suffix.lower() == ".csv":
+        local_path = RAW_DATA_DIR / candidate.name
+        if local_path.exists():
+            return pd.read_csv(local_path)
+        table = ALIASES.get(candidate.name)
+        if not table:
+            raise FileNotFoundError(
+                f"{candidate.name} is not present in data/raw and has no Gold-table mapping."
+            )
+        return load_gold_table(table)
+
+    return load_gold_table(file_name)
+
+
+def get_dataset_summary(df: pd.DataFrame) -> dict:
+    """Return a compact, safe summary for any loaded dataset."""
+    return {
+        "rows": int(len(df)),
+        "columns": int(len(df.columns)),
+        "missing_values": int(df.isna().sum().sum()),
+        "duplicate_rows": int(df.duplicated().sum()) if len(df) else 0,
+        "memory_mb": round(float(df.memory_usage(deep=True).sum()) / (1024 ** 2), 2),
+    }
+
+
+def clear_data_cache() -> None:
+    """Clear Streamlit's cached Gold-table results after a refresh."""
+    load_gold_table.clear()
